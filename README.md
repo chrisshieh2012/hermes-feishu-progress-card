@@ -1,5 +1,7 @@
 # Hermes Feishu Progress Card
 
+[中文](README.zh-CN.md)
+
 One updating Feishu (Lark) progress card per turn, instead of one card per tool call.
 
 Out of the box, Hermes's Feishu channel pushes a status card for every tool call
