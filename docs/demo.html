@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>飞书进度卡 · 交互演示</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f0f1f5; color: #1f2329; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .page { max-width: 560px; margin: 0 auto; padding: 28px 16px 48px; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  .sub { color: #646a73; font-size: 14px; line-height: 1.7; margin: 0 0 20px; }
+  .sub code { background: #e8eaed; border-radius: 4px; padding: 0 4px; font-size: 13px; }
+
+  /* ---- 飞书卡片外观（按 feishu_progress.py 的渲染规则） ---- */
+  .card { background: #fff; border-radius: 12px; overflow: hidden; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
+  .card-head { padding: 14px 16px; color: #fff; font-weight: 600; font-size: 16px; line-height: 1.4; transition: background .3s; }
+  .card-head.blue { background: #3370ff; }
+  .card-head.green { background: #00b578; }
+  .card-head.red { background: #d93025; }
+  .card-head.gray { background: #8a919c; }
+  .card-body { padding: 16px; }
+  .bar-track { height: 8px; border-radius: 4px; background: #e8eaed; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 4px; transition: width .5s, background .3s; }
+  .steps { margin: 14px 0 0; padding: 0; list-style: none; font-size: 14px; line-height: 1.9; }
+  .steps li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .steps li.done { color: #1f2329; }
+  .steps li.current { color: #1f2329; font-weight: 600; }
+  .steps li.pending { color: #9aa1ab; }
+  .status { margin: 12px 0 0; font-size: 14px; color: #646a73; }
+  .conclusion { margin: 10px 0 0; padding: 10px 12px; background: #f5f6f8; border-radius: 8px; font-size: 14px; line-height: 1.7; }
+  .conclusion b { color: #1f2329; }
+
+  /* ---- 演示控制（模拟飞书按钮回调，本地 JS） ---- */
+  .controls { margin-top: 20px; background: #fff; border-radius: 12px; padding: 16px; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
+  .controls h2 { font-size: 14px; margin: 0 0 4px; }
+  .controls p { font-size: 13px; color: #646a73; line-height: 1.7; margin: 0 0 12px; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  button { border: 1px solid #d0d3d8; background: #fff; border-radius: 8px; padding: 8px 14px; font-size: 14px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: #3370ff; color: #3370ff; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: #3370ff; border-color: #3370ff; color: #fff; }
+  button.primary:hover:not(:disabled) { background: #2b62e0; color: #fff; }
+  button.danger { border-color: #d93025; color: #d93025; }
+  button.danger:hover:not(:disabled) { background: #d93025; color: #fff; }
+  .readout { margin-top: 12px; font-size: 13px; color: #646a73; }
+
+  .rules { margin-top: 20px; font-size: 13px; color: #646a73; line-height: 1.9; }
+  .rules h2 { font-size: 14px; color: #1f2329; margin: 0 0 4px; }
+  .rules code { background: #e8eaed; border-radius: 4px; padding: 0 4px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>飞书进度卡 · 交互演示</h1>
+  <p class="sub">这是 <code>feishu_progress.py</code> 渲染出来的同一张卡，用网页复刻了一遍，按钮都是真实可点的。
+  点按钮就是在本地跑 JS 改卡片状态——飞书里的按钮点完是回调机器人服务端，演示不需要服务端，所以这里用本地模拟。
+  标题、步骤、轮次和用时，取的是真机实测那次任务的原样。</p>
+
+  <div class="card">
+    <div class="card-head gray" id="cardHead">查一下记忆里 GPU 供应商扫描的最新进展，然后用 term</div>
+    <div class="card-body">
+      <div class="bar-track"><div class="bar-fill" id="barFill" style="width:0%;background:#3370ff"></div></div>
+      <ul class="steps" id="steps"></ul>
+      <p class="status" id="statusLine">点击「开始任务」，模拟一轮飞书任务。</p>
+      <div class="conclusion" id="conclusion" style="display:none"></div>
+    </div>
+  </div>
+
+  <div class="controls">
+    <h2>演示控制</h2>
+    <p>模拟飞书卡片的按钮回调：开始后每 1.5 秒推进一步（真实网关是按工具事件推），也可以手动点「下一步」。</p>
+    <div class="btn-row">
+      <button class="primary" id="btnStart">开始任务</button>
+      <button id="btnNext">下一步</button>
+      <button id="btnOk">成功</button>
+      <button class="danger" id="btnFail">失败</button>
+      <button id="btnReset">重置</button>
+    </div>
+    <p class="readout" id="readout">状态：待开始</p>
+  </div>
+
+  <div class="rules">
+    <h2>和真实实现对应的规则</h2>
+    <div>进度值：每轮 +2，上限 90；成功拉满 100，失败保留到达值（<code>min(90, 轮次 × 2)</code>）。</div>
+    <div>步骤最多显示 8 条，超出的折叠成「已完成 N 步」；标题截取用户消息第一行 30 字；关键词摘要截取 20 字。</div>
+    <div>真实网关里 patch 节流 800ms、静默 12 秒心跳、失败重试 1 秒和 3 秒各一次；演示里用 1.5 秒一步代替工具事件。</div>
+    <div>进度条量程常量 <code>_CHART_VALUE_SCALE = 1.0</code>（0–100 口径），尚未在真实飞书客户端上验证。</div>
+  </div>
+</div>
+
+<script>
+var STEPS = [
+  { text: "正在查记忆：GPU 供应商扫描 最新 进展", round: 1 },
+  { text: "正在执行命令：find", round: 1 },
+  { text: "正在读取技能", round: 2 },
+  { text: "正在查记忆：GPU cloud vendor sca", round: 2 },
+  { text: "正在查看工具说明", round: 3 },
+  { text: "正在执行命令：find", round: 3 },
+  { text: "正在查会话", round: 4 }
+];
+var SUCCESS_CONCLUSION = "<b>GPU 供应商扫描：</b> 查了长期记忆和 Hermes 历史会话，未找到能确认最新进展的记录。这不代表扫描没做过，只是当前记录不足以判断做到哪一步。";
+var FAIL_REASON = "目标路径不存在，无法继续执行";
+
+var state = "idle";       // idle | running | success | failed
+var stepIdx = -1;         // 已到达的步骤下标（-1 = 还没开始）
+var elapsed = 0;          // 已用秒数
+var elapsedTimer = null, autoTimer = null;
+
+function fmt(sec) { return Math.floor(sec / 60) + " 分 " + (sec % 60) + " 秒"; }
+function round() { return stepIdx < 0 ? 0 : STEPS[stepIdx].round; }
+function progress() { return state === "success" ? 100 : Math.min(90, round() * 2); }
+function barColor() {
+  return state === "success" ? "#00b578" : state === "failed" ? "#d93025" : "#3370ff";
+}
+function headClass() {
+  return state === "success" ? "green" : state === "failed" ? "red" : state === "running" ? "blue" : "gray";
+}
+
+function render() {
+  var head = document.getElementById("cardHead");
+  head.className = "card-head " + headClass();
+
+  var bar = document.getElementById("barFill");
+  bar.style.width = progress() + "%";
+  bar.style.background = barColor();
+
+  var ul = document.getElementById("steps");
+  var html = "";
+  for (var i = 0; i < STEPS.length; i++) {
+    var cls, icon;
+    if (state === "idle" || i > stepIdx) { cls = "pending"; icon = "○"; }
+    else if (i === stepIdx && state === "running") { cls = "current"; icon = "◐"; }
+    else { cls = "done"; icon = "●"; }
+    html += '<li class="' + cls + '">' + icon + " " + STEPS[i].text + "</li>";
+  }
+  ul.innerHTML = html;
+
+  var status = document.getElementById("statusLine");
+  var concl = document.getElementById("conclusion");
+  if (state === "idle") {
+    status.textContent = "点击「开始任务」，模拟一轮飞书任务。";
+    concl.style.display = "none";
+  } else if (state === "running") {
+    status.textContent = stepIdx < 0
+      ? "收到，正在处理。"
+      : STEPS[stepIdx].text + " · 第 " + round() + " 轮 · 已用 " + fmt(elapsed);
+    concl.style.display = "none";
+  } else if (state === "success") {
+    status.textContent = "已完成 · 共 " + round() + " 轮 · 用时 " + fmt(elapsed);
+    concl.innerHTML = SUCCESS_CONCLUSION;
+    concl.style.display = "block";
+  } else {
+    status.textContent = "执行失败 · 停在第 " + round() + " 轮：" + FAIL_REASON;
+    concl.innerHTML = "失败原因：" + FAIL_REASON + "。";
+    concl.style.display = "block";
+  }
+
+  document.getElementById("readout").textContent =
+    state === "idle" ? "状态：待开始" :
+    state === "running" ? "状态：进行中 · 第 " + round() + " 轮 · 进度值 " + progress() :
+    state === "success" ? "状态：已完成 · 进度值 100" :
+    "状态：已失败 · 进度值 " + progress() + "（保留到达值，不拉满）";
+
+  document.getElementById("btnStart").disabled = state === "running";
+  document.getElementById("btnNext").disabled = state !== "running";
+  document.getElementById("btnOk").disabled = state !== "running";
+  document.getElementById("btnFail").disabled = state !== "running";
+}
+
+function stopTimers() {
+  if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
+  if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
+}
+
+function tickElapsed() {
+  elapsed++;
+  render();
+}
+
+function scheduleAuto() {
+  autoTimer = setTimeout(function () {
+    if (state !== "running") return;
+    advance();
+    if (state === "running" && stepIdx < STEPS.length - 1) scheduleAuto();
+  }, 1500);
+}
+
+function advance() {
+  if (state !== "running" || stepIdx >= STEPS.length - 1) return;
+  stepIdx++;
+  render();
+}
+
+document.getElementById("btnStart").onclick = function () {
+  stopTimers();
+  state = "running"; stepIdx = -1; elapsed = 0;
+  render();
+  elapsedTimer = setInterval(tickElapsed, 1000);
+  scheduleAuto();
+};
+document.getElementById("btnNext").onclick = function () {
+  if (state !== "running") return;
+  advance();
+};
+document.getElementById("btnOk").onclick = function () {
+  if (state !== "running") return;
+  stopTimers();
+  state = "success";
+  render();
+};
+document.getElementById("btnFail").onclick = function () {
+  if (state !== "running") return;
+  stopTimers();
+  state = "failed";
+  render();
+};
+document.getElementById("btnReset").onclick = function () {
+  stopTimers();
+  state = "idle"; stepIdx = -1; elapsed = 0;
+  render();
+};
+
+render();
+</script>
+</body>
+</html>

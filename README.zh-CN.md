@@ -14,6 +14,10 @@
 - **补丁节流**：每 800ms 最多 patch 一次，突发合并；静默 12 秒后心跳刷新用时；最多重试 2 次（1 秒、3 秒后）后停止更新。
 - **范围**：仅飞书私聊（不含群聊），受现有的 `display.platforms.feishu.busy_ack_detail` 开关控制。工具进度刷屏保持关闭（`display.platforms.feishu.tool_progress off`）；子代理走同一套 turn hook，同样受约束。
 
+## 交互演示
+
+[docs/demo.html](docs/demo.html) 是个单文件页面，渲染的是同一张卡，可以点着走完一轮模拟：开始、一步步推工具、成功变绿或失败变红。按钮是在本地跑 JS 模拟飞书卡片的回调，不需要飞书应用和网关。在浏览器里打开这个文件就能玩；也可以在仓库 Settings → Pages 里选 Deploy from branch → `main` → `/docs`，拿到在线地址。
+
 ## 安装
 
 前置条件：Hermes 的 git checkout。已在 v0.23.4 上测试（提交 `8fc0374447313e276f6b9a2764bfc750190c966a`）；补丁基线为 `e97efa9c350f1b5a47b8825696af5a7fad6f8778`。

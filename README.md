@@ -27,6 +27,15 @@ a turn starts and update it in place until the turn ends:
   (`display.platforms.feishu.tool_progress off`); subagents are covered by the same
   turn hooks.
 
+## Interactive demo
+
+[docs/demo.html](docs/demo.html) is a standalone page that renders the same card
+and lets you click through a simulated turn: start, step through the tools, finish
+green or red. The buttons run local JavaScript that simulates the Feishu card
+callbacks — no Feishu app or gateway needed. Open the file in a browser, or enable
+GitHub Pages (Settings → Pages → Deploy from branch → `main` → `/docs`) for a
+live link.
+
 ## Install
 
 Prerequisites: a Hermes git checkout. Tested on v0.23.4
