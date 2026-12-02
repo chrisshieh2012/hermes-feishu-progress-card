@@ -1,0 +1,950 @@
+diff --git a/gateway/run_busy.py b/gateway/run_busy.py
+index 85c90b2ec..b1a069745 100644
+--- a/gateway/run_busy.py
++++ b/gateway/run_busy.py
+@@ -878,7 +878,11 @@ class GatewayBusySessionMixin:
+                 "busy_ack_detail", True,
+             )
+         )
+-        if busy_ack_detail_enabled and running_agent and running_agent is not _AGENT_PENDING_SENTINEL:
++        turn_ctx = getattr(_busy_state.turn, "ctx", None) if _busy_state else None
++        progress_card = getattr(turn_ctx, "feishu_progress_card", None)
++        has_card = (getattr(event.source.platform, "value", None) == "feishu"
++                    and progress_card is not None and progress_card.has_message is True)
++        if busy_ack_detail_enabled and not has_card and running_agent and running_agent is not _AGENT_PENDING_SENTINEL:
+             try:
+                 summary = running_agent.get_activity_summary()
+                 elapsed_min = 0
+diff --git a/gateway/run_turn.py b/gateway/run_turn.py
+index 58ce57122..452eb5b47 100644
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -1965,6 +1965,22 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
+         turn_ctx._status_thread_metadata = _status_thread_metadata
+         return _status_thread_metadata
+ 
++    @staticmethod
++    def _start_feishu_turn_progress(disp, turn_ctx: TurnContext, title: str) -> None:
++        source = turn_ctx.source
++        if (getattr(source.platform, "value", None) != "feishu" or source.chat_type != "dm"
++                or turn_ctx.scheduled_heartbeat or turn_ctx.mute_notification_reply
++                or not automatic_notices_allowed(source)
++                or not disp.resolve_display_setting(disp.user_config, disp.platform_key, "busy_ack_detail", True)):
++            return
++        adapter = turn_ctx._status_adapter
++        start = getattr(type(adapter), "_start_turn_progress_card", None)
++        if callable(start):
++            try:
++                turn_ctx.feishu_progress_card = start(adapter, source.chat_id, title, turn_ctx._status_thread_metadata)
++            except Exception:
++                logger.warning("Feishu progress card setup failed")
++
+     async def _run_agent_notify_long_running(
+         self, disp: GatewayRunner._RunAgentDisplay, turn_ctx: TurnContext, _executor_task_holder: list,
+     ) -> None:
+@@ -1991,6 +2007,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
+                 session_key, agent_holder[0], _executor_task_holder[0]
+             ):
+                 break
++            if turn_ctx.feishu_progress_card is not None and turn_ctx.feishu_progress_card.has_message:
++                break  # the interactive card owns the heartbeat and its terminal state
+             _notify_adapter = self._delivery_adapter_for(source) or _notify_adapter  # reconnects retire it (#138133)
+             _elapsed_mins = int((time.time() - _notify_start) // 60)
+             # Terse heartbeat by default; the iteration counter is gated on busy_ack_detail.
+@@ -2121,11 +2139,15 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
+             else spawn(self._run_agent_notify_long_running(disp, turn_ctx, _executor_task_holder))
+         )
+ 
++        self._start_feishu_turn_progress(disp, turn_ctx, title_user_message or message)
++        response = None
+         try:
+             # run_sync is TurnRunner.run_sync (bound method; executor call unchanged).
+             worker = self._run_agent_start_turn_worker(turn_ctx, turn_runner.run_sync)
+             _executor_task_holder[0] = worker.executor_task  # read late by _notify_long_running
+             response = await self._run_agent_await_turn_worker(worker, turn_ctx, _interrupt_detected, interrupt_monitor)
++            if turn_ctx.feishu_progress_card is not None:
++                turn_ctx.feishu_progress_card.finish_turn(response)
+             if isinstance(response, dict):
+                 response["_notification_reply_muted"] = turn_ctx.mute_notification_reply
+             self._run_agent_evict_on_fallback(turn_ctx)
+@@ -2141,6 +2163,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
+                     turn_ctx, adapter, pending, pending_event, response, result, stream_task,
+                 )
+         finally:
++            if response is None and turn_ctx.feishu_progress_card is not None:
++                turn_ctx.feishu_progress_card.finish_turn(None)
+             await self._run_agent_cleanup_turn_tasks(
+                 turn_ctx, progress_task=progress_task, log_task=log_task, interrupt_monitor=interrupt_monitor,
+                 _notify_task=_notify_task, tracking_task=tracking_task, stream_task=stream_task,
+diff --git a/gateway/run_turn_progress.py b/gateway/run_turn_progress.py
+index cc5f40e3a..e346e2c63 100644
+--- a/gateway/run_turn_progress.py
++++ b/gateway/run_turn_progress.py
+@@ -200,6 +200,12 @@ class GatewayTurnProgressMixin:
+     def progress_callback(self, event_type: str, tool_name: str | None = None, preview: str | None = None, args: dict | None = None, **kwargs):
+         """Callback invoked by agent on tool lifecycle events."""
+         ctx = self._ctx
++        if (ctx.feishu_progress_card is not None and event_type == "tool.started" and tool_name
++                and ctx._run_still_current() and not self._agent_interrupted()):
++            summary = self._runner._agent_activity_summary(ctx.agent_holder[0])
++            iteration = summary.get("api_call_count")
++            if type(iteration) is int and iteration > 0:
++                ctx.feishu_progress_card.record_tool_start(iteration, tool_name, args)
+         if local_viewer_turn(self):
+             try:
+                 from gateway import local_viewer_events
+diff --git a/gateway/turn_context.py b/gateway/turn_context.py
+index f7fdf4973..5716bb08e 100644
+--- a/gateway/turn_context.py
++++ b/gateway/turn_context.py
+@@ -30,6 +30,7 @@ class TurnContext:
+     tool_progress_enabled: bool = False
+     progress_queue: Any = None
+     log_queue: Any = None
++    feishu_progress_card: Any = None
+     # mutable single-element containers (shared with the outer body)
+     last_progress_msg: list = field(default_factory=lambda: [None])
+     last_tool: list = field(default_factory=lambda: [None])
+diff --git a/plugins/platforms/feishu/adapter.py b/plugins/platforms/feishu/adapter.py
+index 5fa358c36..71aad31e6 100644
+--- a/plugins/platforms/feishu/adapter.py
++++ b/plugins/platforms/feishu/adapter.py
+@@ -24,6 +24,7 @@ import asyncio
+ import collections
+ import concurrent.futures
+ import contextvars
++import functools
+ import hashlib
+ import itertools
+ import json
+@@ -1801,15 +1802,23 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
+ 
+     async def _send_interactive_card(
+         self, chat_id: str, card: dict[str, Any], metadata: Optional[dict[str, Any]], failure_message: str, *,
+-        state_map: dict[int, dict[str, str]], state_id: int, session_key: str, extra_state: Optional[dict[str, str]] = None,
++        state_map: Optional[dict[int, dict[str, str]]] = None, state_id: Optional[int] = None,
++        session_key: str = "", extra_state: Optional[dict[str, str]] = None,
+     ) -> SendResult:
+-        """Send a button card and, on success, remember where it went (plus *extra_state*) so a click can be validated."""
++        """Send a card and, for button cards, remember the state needed to validate clicks."""
++        if state_map is None:
++            # A timeout can mean the card was created. Avoid retrying a non-idempotent create.
++            response = await self._send_raw_message(
++                chat_id=chat_id, msg_type="interactive", payload=json.dumps(card, ensure_ascii=False),
++                reply_to=None, metadata=metadata, quiet_sdk=True,
++            )
++            return self._finalize_send_result(response, failure_message)
+         response = await self._feishu_send_with_retry(
+             chat_id=chat_id, msg_type="interactive", payload=json.dumps(card, ensure_ascii=False),
+             reply_to=None, metadata=metadata,
+         )
+         result = self._finalize_send_result(response, failure_message)
+-        if result.success:
++        if result.success and state_id is not None:
+             state_map[state_id] = {
+                 "session_key": session_key,
+                 "message_id": result.message_id or "",
+@@ -1818,6 +1827,30 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
+             }
+         return result
+ 
++    def _start_turn_progress_card(self, chat_id: str, title: str, metadata: Optional[dict[str, Any]]):
++        if not (self._client and self._app_id and self._app_secret):
++            return None
++        from .feishu_progress import FeishuProgressCard
++
++        async def send(card):
++            result = await self._send_interactive_card(chat_id, card, metadata, "send progress card failed")
++            return result.message_id if result.success else None
++
++        progress = FeishuProgressCard(self._app_id, self._app_secret, patch_card=self._update_interactive_card)
++        progress.send_initial_via(title, send)
++        return progress
++
++    def _update_interactive_card(self, message_id: str, content: str) -> bool:
++        """Called from the card's worker; Edit Message only handles text/post."""
++        from .feishu_progress import _call_sdk
++
++        client = self._client
++        if not client:
++            return False
++        body = _sdk_build(PatchMessageRequestBody, content=content)
++        request = _sdk_build(PatchMessageRequest, message_id=message_id, request_body=body)
++        return self._response_succeeded(_call_sdk(client.im.v1.message.patch, request))
++
+     @staticmethod
+     def _build_update_prompt_card(*, prompt: str, default: str, prompt_id: int) -> dict[str, Any]:
+         default_hint = t("platform.feishu.update_prompt.default_hint", default=default) if default else ""
+@@ -3610,7 +3643,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
+ 
+     async def _send_raw_message(
+         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
++        quiet_sdk: bool = False,
+     ) -> Any:
++        run = self._run_blocking
++        if quiet_sdk:
++            from .feishu_progress import _call_sdk
++            run = functools.partial(run, _call_sdk)
+         thread_id = (metadata or {}).get("thread_id")
+         effective_reply_to = reply_to or ((metadata or {}).get("reply_to_message_id") if thread_id else None)
+         if effective_reply_to:
+@@ -3618,7 +3656,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
+                 content=payload, msg_type=msg_type, reply_in_thread=bool(thread_id), uuid_value=str(uuid.uuid4()),
+             )
+             request = self._build_reply_message_request(effective_reply_to, body)
+-            return await self._run_blocking(self._client.im.v1.message.reply, request)
++            return await run(self._client.im.v1.message.reply, request)
+         if thread_id:
+             # reply→create fallback inside a topic: thread_id as receive_id keeps it in the topic.
+             receive_id, receive_id_type = thread_id, "thread_id"
+@@ -3630,7 +3668,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
+             receive_id=receive_id, msg_type=msg_type, content=payload, uuid_value=str(uuid.uuid4()),
+         )
+         request = self._build_create_message_request(receive_id_type, body)
+-        return await self._run_blocking(self._client.im.v1.message.create, request)
++        return await run(self._client.im.v1.message.create, request)
+ 
+     @staticmethod
+     def _response_succeeded(response: Any) -> bool:
+diff --git a/plugins/platforms/feishu/feishu_progress.py b/plugins/platforms/feishu/feishu_progress.py
+new file mode 100644
+index 000000000..348f670bd0d8b7bbcc4a032e4ffadc3f4fcf6d08
+--- /dev/null
++++ b/plugins/platforms/feishu/feishu_progress.py
+@@ -0,0 +1,396 @@
++"""Render one Feishu progress card per task via lark-oapi 1.6.5."""
++
++import asyncio
++import contextvars
++import html
++import json
++import logging
++import os
++import re
++import threading
++import time
++from dataclasses import dataclass, replace
++from typing import Awaitable, Callable, Optional, Tuple
++
++import lark_oapi as lark
++from lark_oapi.api.im.v1 import (
++    CreateMessageRequest,
++    CreateMessageRequestBody,
++    PatchMessageRequest,
++    PatchMessageRequestBody,
++)
++
++TOOL_LABELS_ZH = {
++    "terminal": "正在执行命令",
++    "skill_view": "正在读取技能",
++    "Reading skill": "正在读取技能",
++    "memos_search": "正在查记忆",
++    "memos_get": "正在读取记忆条目",
++    "read_file": "正在读取文件",
++    "write_file": "正在写文件",
++    "edit_file": "正在编辑文件",
++    "search": "正在搜索",
++    "web_search": "正在搜索",
++    "browser": "正在浏览网页",
++    "delegate": "正在派发子任务",
++    "子任务": "正在派发子任务",
++    "tool_describe": "正在查看工具说明",
++    "session_search": "正在查会话",
++}
++
++_MIN_INTERVAL = 0.8
++_HEARTBEAT = 12.0
++_RETRY_DELAYS = (1.0, 3.0)
++_MAX_STEPS = 8
++# Provisional: match the supplied Feishu prototype pending the Mac mini A/B test.
++# VChart documents [0, 1]; its Feishu wrapper's mobile behavior still needs verification.
++_CHART_VALUE_SCALE = 1.0
++_ICONS = {"done": "●", "current": "◐", "pending": "○", "failed": "●"}
++_LOG = logging.getLogger(__name__)
++_SDK_LOG = logging.getLogger("Lark")
++_SDK_CALL = threading.local()
++
++
++@dataclass(frozen=True)
++class _Step:
++    text: str
++    status: str
++
++
++@dataclass(frozen=True)
++class _Snapshot:
++    title: str
++    started_at: float
++    iteration: int = 0
++    current_tool: str = ""
++    steps: Tuple[_Step, ...] = ()
++    collapsed_done: int = 0
++    state: str = "running"
++    conclusion: str = ""
++
++
++def _label(tool_name: str) -> str:
++    if tool_name.startswith("browser_"):
++        return TOOL_LABELS_ZH["browser"]
++    if tool_name.startswith("Reading skill"):
++        return TOOL_LABELS_ZH["Reading skill"]
++    return TOOL_LABELS_ZH.get(tool_name, tool_name) or "收到，正在处理"
++
++
++def _markdown(text: str) -> str:
++    return re.sub(r"([\\`*_\[\]~])", r"\\\1", html.escape(text, quote=False))
++
++
++def _duration(seconds: float) -> str:
++    seconds = int(seconds)
++    if seconds < 3600:
++        return f"{seconds // 60} 分 {seconds % 60} 秒"
++    return f"{seconds // 3600} 小时 {(seconds % 3600) // 60} 分"
++
++
++def _allow_sdk_log(_record):
++    return not getattr(_SDK_CALL, "private", False)
++
++
++# SDK 1.6.5 traces auth bodies and headers at DEBUG. Other SDK calls retain their logs.
++_SDK_LOG.addFilter(_allow_sdk_log)
++
++
++def _call_sdk(call, request):
++    previous = getattr(_SDK_CALL, "private", False)
++    _SDK_CALL.private = True
++    try:
++        return call(request)
++    finally:
++        _SDK_CALL.private = previous
++
++
++def _build_card(snapshot: _Snapshot, now: float, show_chart: bool) -> str:
++    elapsed = _duration(now - snapshot.started_at)
++    active_value = min(90, snapshot.iteration * 2)
++    if snapshot.state == "success":
++        template, color, value = "green", "#00B578", 100
++        status = f"已完成 · 共 {snapshot.iteration} 轮 · 用时 {elapsed}"
++    elif snapshot.state == "failed":
++        template, color, value = "red", "#D93025", active_value
++        reason = re.split(r"[。！？\n]", snapshot.conclusion, maxsplit=1)[0][:120]
++        status = f"执行失败 · 停在第 {snapshot.iteration} 轮：{reason or '未提供失败原因'}"
++    else:
++        template, color = "blue", "#3370FF"
++        value = active_value
++        status = "收到，正在处理。"
++        if snapshot.iteration:
++            status = f"{_label(snapshot.current_tool)} · 第 {snapshot.iteration} 轮 · 已用 {elapsed}"
++
++    elements = []
++    if show_chart:
++        elements.append({
++            "tag": "chart", "element_id": "progress_bar", "height": "24px", "preview": False,
++            "chart_spec": {
++                "type": "linearProgress", "direction": "horizontal",
++                "xField": "value", "yField": "name",
++                "data": {"values": [{"value": value * _CHART_VALUE_SCALE, "name": "活跃指示"}]},
++                "progress": {"style": {"fill": color}}, "bandWidth": 8,
++                "axes": [{"orient": "bottom", "visible": False},
++                         {"orient": "left", "visible": False}],
++                "label": {"visible": False}, "tooltip": {"visible": False},
++            },
++        })
++    if snapshot.steps:
++        lines = [f"已完成 {snapshot.collapsed_done} 步"] if snapshot.collapsed_done else []
++        lines.extend(f"{_ICONS[step.status]} {_markdown(step.text)}" for step in snapshot.steps)
++        elements.append({"tag": "markdown", "element_id": "steps", "content": "\n".join(lines)})
++    elements.append({"tag": "markdown", "element_id": "status_line", "content": _markdown(status)})
++    if snapshot.conclusion:
++        elements.append({"tag": "markdown", "element_id": "conclusion",
++                         "content": _markdown(snapshot.conclusion)})
++    card = {
++        "schema": "2.0",
++        "config": {"update_multi": True, "enable_forward": False,
++                   "summary": {"content": "正在执行任务" if snapshot.state == "running" else status}},
++        "header": {"template": template, "title": {"tag": "plain_text", "content": snapshot.title}},
++        "body": {"elements": elements},
++    }
++    return json.dumps(card, ensure_ascii=False)
++
++
++class FeishuProgressCard:
++    """Create one instance per task. Only the worker sends patches."""
++
++    def __init__(self, app_id: Optional[str] = None, app_secret: Optional[str] = None,
++                 *, show_chart: bool = True, patch_card: Optional[Callable[[str, str], bool]] = None):
++        app_id = app_id or os.getenv("FEISHU_APP_ID")
++        app_secret = app_secret or os.getenv("FEISHU_APP_SECRET")
++        if not app_id or not app_secret:
++            raise ValueError("Feishu app credentials are required")
++        credentials = sorted({app_id, app_secret}, key=len, reverse=True)
++        self._credential_pattern = re.compile("|".join(map(re.escape, credentials)))
++        self._patch_card = patch_card
++        if patch_card is None:
++            builder = lark.Client.builder().app_id(app_id).app_secret(app_secret).timeout(3)
++            sdk_level = _SDK_LOG.level
++            try:
++                builder.log_level(lark.LogLevel(sdk_level))
++            except ValueError:
++                pass
++            try:
++                self._client = builder.build()
++            finally:
++                if _SDK_LOG.level != sdk_level:
++                    _SDK_LOG.setLevel(sdk_level)
++        self._show_chart = show_chart
++        self._condition = threading.Condition()
++        self._message_id = None
++        self._snapshot = None  # type: Optional[_Snapshot]
++        self._worker = None  # type: Optional[threading.Thread]
++        self._send_task = None
++        self._send_attempted = False
++        self._delivery_failed = False
++        self._terminal_delivered = False
++        self._last_change = 0.0
++
++    @property
++    def snapshot(self) -> Optional[_Snapshot]:
++        """Read-only task state, independent of transport and credentials."""
++        with self._condition:
++            return self._snapshot
++
++    def _clean(self, text: str) -> str:
++        return self._credential_pattern.sub("[已隐藏]", text).strip()
++
++    @property
++    def has_message(self) -> bool:
++        with self._condition:
++            return self._message_id is not None
++
++    def _begin(self, title: str) -> _Snapshot:
++        self._send_attempted = True
++        title = self._clean(title).partition("\n")[0].strip()[:30] or "任务进度"
++        self._snapshot = _Snapshot(title=title, started_at=time.monotonic())
++        self._last_change = self._snapshot.started_at
++        return self._snapshot
++
++    def _activate(self, initial: _Snapshot, message_id: str) -> None:
++        self._message_id = message_id
++        self._worker = threading.Thread(
++            target=contextvars.copy_context().run, args=(self._run, initial, time.monotonic()),
++            daemon=True, name="feishu-progress-card",
++        )
++        self._worker.start()
++
++    def send_initial_via(self, title: str, send: Callable[[dict], Awaitable[Optional[str]]]) -> None:
++        """Start a single adapter send while buffering any early tool or terminal events."""
++        with self._condition:
++            if self._send_attempted:
++                return
++            initial = self._begin(title)
++        self._send_task = asyncio.create_task(self._send_via(initial, send))
++
++    async def _send_via(self, initial, send) -> None:
++        try:
++            message_id = await send(json.loads(_build_card(initial, initial.started_at, self._show_chart)))
++        except Exception:
++            message_id = None
++        with self._condition:
++            if message_id:
++                self._activate(initial, message_id)
++            else:
++                self._delivery_failed = True
++                _LOG.warning("Feishu progress card create failed")
++
++    def send_initial(self, receive_id: str, title: str,
++                     receive_id_type: str = "chat_id") -> Optional[str]:
++        """Send the initial card once. Return its message ID or None on failure."""
++        with self._condition:
++            if self._send_attempted:
++                return self._message_id
++            initial = self._begin(title)
++            req = CreateMessageRequest.builder().receive_id_type(receive_id_type).request_body(
++                CreateMessageRequestBody.builder().receive_id(receive_id).msg_type("interactive")
++                .content(_build_card(initial, initial.started_at, self._show_chart)).build()
++            ).build()
++            try:
++                response = _call_sdk(self._client.im.v1.message.create, req)
++                if response.success() and response.data.message_id:
++                    self._activate(initial, response.data.message_id)
++            except Exception:
++                self._delivery_failed = True
++                _LOG.warning("Feishu progress card create raised an exception")
++                return None
++            if self._message_id is None:
++                self._delivery_failed = True
++                _LOG.warning("Feishu progress card create failed")
++                return None
++            return self._message_id
++
++    def update(self, iteration: int, tool_name: str, *, status: str = "current",
++               file_path: str = "", command: str = "", keyword: str = "") -> None:
++        """Record a tool step. Only the tool's matching summary field is read."""
++        if status not in _ICONS or iteration < 0:
++            raise ValueError("Invalid tool status or iteration")
++        tool_name = " ".join(self._clean(tool_name).split())[:80]
++        summary = ""
++        if tool_name in ("read_file", "write_file", "edit_file"):
++            summary = self._clean(file_path).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
++        elif tool_name == "terminal" and command.strip():
++            executable = self._clean(command).split(maxsplit=1)[0].rsplit("/", 1)[-1]
++            if re.fullmatch(r"[a-zA-Z0-9_.+\-]+", executable):
++                summary = executable
++        elif tool_name in ("search", "web_search", "memos_search"):
++            summary = " ".join(self._clean(keyword).split())[:20]
++        summary = " ".join(summary.split())[:60]
++        text = f"{_label(tool_name)}：{summary}" if summary else _label(tool_name)
++
++        with self._condition:
++            old = self._snapshot
++            if old is None or old.state != "running" or self._delivery_failed or iteration < old.iteration:
++                return
++            steps = old.steps
++            collapsed_done = old.collapsed_done
++            last = steps[-1] if steps else None
++            same_tool = last is not None and (iteration, tool_name) == (old.iteration, old.current_tool)
++            if same_tool and (last.status in ("current", "pending") or
++                              (last.status == status and (last.text == text or not summary))):
++                step = _Step(text if summary else last.text, status)
++                steps = steps[:-1] + (step,)
++            else:
++                if last is not None and last.status == "current":
++                    steps = steps[:-1] + (replace(last, status="done"),)
++                steps += (_Step(text, status),)
++                if len(steps) > _MAX_STEPS:
++                    collapsed_done += steps[0].status == "done"
++                    steps = steps[1:]
++            new = replace(old, iteration=iteration, current_tool=tool_name,
++                          steps=steps, collapsed_done=collapsed_done)
++            if new != old:
++                self._snapshot = new
++                self._last_change = time.monotonic()
++                self._condition.notify()
++
++    def record_tool_start(self, iteration: int, tool_name: str, args: Optional[dict]) -> None:
++        if not isinstance(args, dict):
++            args = {}
++        fields = {"file_path": args.get("path"), "command": args.get("command"),
++                  "keyword": args.get("query")}
++        self.update(iteration, tool_name, **{key: val for key, val in fields.items() if isinstance(val, str)})
++
++    def finish_turn(self, result: Optional[dict]) -> None:
++        result = result if isinstance(result, dict) else {}
++        success = bool(result) and not (result.get("failed") or result.get("interrupted")
++                                       or result.get("completed") is False)
++        iteration = result.get("api_calls")
++        conclusion = result.get("final_response")
++        if not isinstance(conclusion, str) or not conclusion.strip():
++            conclusion = "任务已完成。" if success else "任务未正常结束，请查看文字结论。"
++        self.finish(success=success, conclusion=conclusion, iteration=iteration if type(iteration) is int else 0,
++                    wait=False)
++
++    def finish(self, *, success: bool = True, conclusion: str = "",
++               iteration: int = 0, wait: bool = True) -> bool:
++        """Finalize in place. With wait=False, queue delivery and return its current status."""
++        with self._condition:
++            snapshot = self._snapshot
++            if snapshot is None:
++                return False
++            if snapshot.state == "running":
++                steps = snapshot.steps
++                if steps and steps[-1].status == "current":
++                    steps = steps[:-1] + (replace(steps[-1], status="done" if success else "failed"),)
++                self._snapshot = replace(snapshot, steps=steps, state="success" if success else "failed",
++                                         iteration=max(snapshot.iteration, iteration),
++                                         conclusion=self._clean(conclusion)[:300])
++                self._condition.notify()
++            worker = self._worker
++        if wait and worker is not None:
++            worker.join()
++        return self._terminal_delivered
++
++    def _run(self, delivered: _Snapshot, accepted_at: float) -> None:
++        next_patch = accepted_at + _MIN_INTERVAL
++        last_heartbeat = accepted_at
++        failures = 0
++        retry_at = 0.0
++        while True:
++            with self._condition:
++                snapshot = self._snapshot
++                now = time.monotonic()
++                due = max(next_patch, retry_at)
++                if not failures and snapshot == delivered:
++                    due = max(due, max(last_heartbeat, self._last_change) + _HEARTBEAT)
++                if now < due:
++                    self._condition.wait(due - now)
++                    continue
++
++            ok = self._patch(snapshot, now)
++            completed_at = time.monotonic()
++            # Space every attempt, even after slow requests, retries, or a terminal event.
++            next_patch = completed_at + _MIN_INTERVAL
++            if ok:
++                if snapshot.state != "running":
++                    self._terminal_delivered = True
++                    return
++                if snapshot == delivered:
++                    last_heartbeat = completed_at
++                delivered = snapshot
++                failures = 0
++                retry_at = 0.0
++            elif failures < len(_RETRY_DELAYS):
++                retry_at = completed_at + _RETRY_DELAYS[failures]
++                failures += 1
++            else:
++                with self._condition:
++                    self._delivery_failed = True
++                _LOG.warning("Feishu progress card updates stopped after three failed attempts")
++                return
++
++    def _patch(self, snapshot: _Snapshot, now: float) -> bool:
++        try:
++            content = _build_card(snapshot, now, self._show_chart)
++            if self._patch_card is not None:
++                return self._patch_card(self._message_id, content)
++            req = PatchMessageRequest.builder().message_id(self._message_id).request_body(
++                PatchMessageRequestBody.builder().content(content).build()
++            ).build()
++            return _call_sdk(self._client.im.v1.message.patch, req).success()
++        except Exception:
++            return False
+diff --git a/tests/gateway/test_feishu_progress_wiring.py b/tests/gateway/test_feishu_progress_wiring.py
+new file mode 100644
+index 000000000..786708bd4
+--- /dev/null
++++ b/tests/gateway/test_feishu_progress_wiring.py
+@@ -0,0 +1,126 @@
++import asyncio
++import json
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++
++from gateway.config import Platform
++from gateway.display_config import resolve_display_setting
++from gateway.run_turn import GatewayTurnMixin
++from gateway.run_turn_progress import GatewayTurnProgressMixin
++from gateway.session import SessionSource
++from gateway.turn_context import TurnContext
++from plugins.platforms.feishu.adapter import FeishuAdapter, _load_lark_oapi
++
++
++def display(platform="feishu", detail=True):
++    return SimpleNamespace(
++        platform_key=platform, resolve_display_setting=resolve_display_setting,
++        user_config={"display": {"platforms": {platform: {"busy_ack_detail": detail, "tool_progress": "off"}}}},
++    )
++
++
++def turn_context(adapter, platform="feishu", chat_type="dm"):
++    return TurnContext(
++        source=SessionSource(platform=Platform(platform), chat_id="oc_test", chat_type=chat_type),
++        _status_adapter_pinned=adapter, _run_still_current=lambda: True,
++    )
++
++
++def sdk_result(message_id=None):
++    return SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id=message_id))
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("failed", "template"), [(False, "green"), (True, "red")])
++async def test_feishu_card_uses_existing_client_and_ignores_raw_tool_payload(monkeypatch, failed, template):
++    pytest.importorskip("lark_oapi")
++    assert _load_lark_oapi()
++    monkeypatch.setattr("lark_oapi.Client.builder", Mock(side_effect=AssertionError("second SDK client")))
++    loop = asyncio.get_running_loop()
++    running_patch = asyncio.Event()
++    creates, patches = [], []
++
++    def create(request):
++        creates.append((request.body.msg_type, json.loads(request.body.content)))
++        return sdk_result("om_test")
++
++    def patch(request):
++        patches.append((request.paths["message_id"], json.loads(request.body.content)))
++        loop.call_soon_threadsafe(running_patch.set)
++        return sdk_result()
++
++    api = SimpleNamespace(create=create, patch=patch, update=Mock(), delete=Mock())
++    adapter = object.__new__(FeishuAdapter)
++    adapter._app_id, adapter._app_secret = "test-credential-id", "test-credential-secret"
++    adapter._client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=api)))
++    adapter._run_blocking = asyncio.to_thread
++    ctx = turn_context(adapter)
++    GatewayTurnMixin._start_feishu_turn_progress(display(), ctx, "清理临时目录")
++    card = ctx.feishu_progress_card
++    assert card is not None
++
++    observer = GatewayTurnProgressMixin()
++    observer._ctx = ctx
++    observer._runner = SimpleNamespace(_agent_activity_summary=lambda agent: {"api_call_count": 4, "max_iterations": 500})
++    observer.progress_callback("tool.started", "terminal", "完整指令", {"command": "ls --private", "content": "原始内容"})
++    try:
++        await asyncio.wait_for(running_patch.wait(), timeout=6)
++    finally:
++        card.finish_turn({"failed": failed, "api_calls": 4, "final_response": "路径不存在" if failed else "清理完成"})
++        assert await asyncio.to_thread(card.finish)
++
++    assert len(creates) == 1 and creates[0][0] == "interactive"
++    assert [item[1]["header"]["template"] for item in patches] == ["blue", template]
++    assert all(message_id == "om_test" for message_id, _ in patches)
++    running = {item["element_id"]: item for item in patches[0][1]["body"]["elements"]}
++    assert "正在执行命令：ls" in running["steps"]["content"]
++    assert "第 4 轮" in running["status_line"]["content"]
++    assert all(text not in repr(patches) for text in ("--private", "原始内容", "完整指令", "500"))
++    api.update.assert_not_called()
++    api.delete.assert_not_called()
++
++
++@pytest.mark.asyncio
++async def test_terminal_queued_during_create_uses_the_returned_message_id():
++    pytest.importorskip("lark_oapi")
++    from plugins.platforms.feishu.feishu_progress import FeishuProgressCard
++
++    create_started, release_create = asyncio.Event(), asyncio.Event()
++    patches = []
++
++    async def send(card):
++        create_started.set()
++        await release_create.wait()
++        return "om_delayed"
++
++    def patch(message_id, content):
++        patches.append((message_id, json.loads(content)))
++        return True
++
++    card = FeishuProgressCard("test-credential-id", "test-credential-secret", patch_card=patch)
++    card.send_initial_via("清理临时目录", send)
++    await asyncio.wait_for(create_started.wait(), 5)
++    card.record_tool_start(4, "terminal", {"command": "ls"})
++    card.finish_turn({"failed": True, "api_calls": 4, "final_response": "路径不存在"})
++    assert not card.has_message
++    release_create.set()
++    await asyncio.wait_for(card._send_task, 5)
++    assert await asyncio.to_thread(card.finish)
++    assert [(message_id, payload["header"]["template"]) for message_id, payload in patches] == [
++        ("om_delayed", "red"),
++    ]
++
++
++@pytest.mark.parametrize(("platform", "chat_type", "detail"), [
++    ("photon", "dm", True), ("feishu", "group", True), ("feishu", "dm", False),
++])
++def test_outside_feishu_dm_with_details_enabled_no_card_is_started(platform, chat_type, detail):
++    class Adapter:
++        _start_turn_progress_card = Mock()
++
++    ctx = turn_context(Adapter(), platform, chat_type)
++    GatewayTurnMixin._start_feishu_turn_progress(display(platform, detail), ctx, "清理临时目录")
++    assert ctx.feishu_progress_card is None
++    Adapter._start_turn_progress_card.assert_not_called()
+diff --git a/tests/plugins/platforms/feishu/test_progress_card.py b/tests/plugins/platforms/feishu/test_progress_card.py
+new file mode 100644
+index 000000000..d94cb9170
+--- /dev/null
++++ b/tests/plugins/platforms/feishu/test_progress_card.py
+@@ -0,0 +1,202 @@
++import json
++import logging
++import os
++import threading
++import time
++import unittest
++from dataclasses import asdict
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++pytest.importorskip("lark_oapi")
++
++from plugins.platforms.feishu.feishu_progress import FeishuProgressCard, TOOL_LABELS_ZH, _CHART_VALUE_SCALE
++
++
++def element(card, element_id):
++    return next(item for item in card["body"]["elements"] if item["element_id"] == element_id)
++
++
++def value(card):
++    encoded = element(card, "progress_bar")["chart_spec"]["data"]["values"][0]["value"]
++    return encoded / _CHART_VALUE_SCALE
++
++
++class FakeMessageAPI:
++    def __init__(self):
++        self.creates = []
++        self.patches = []
++        self.results = []
++        self.changed = threading.Condition()
++
++    def create(self, request):
++        self.creates.append(request)
++        return SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_one"))
++
++    def patch(self, request):
++        with self.changed:
++            self.patches.append((time.monotonic(), request.paths["message_id"],
++                                 json.loads(request.body.content)))
++            self.changed.notify_all()
++        result = self.results.pop(0) if self.results else True
++        if isinstance(result, Exception):
++            raise result
++        return SimpleNamespace(success=lambda: result)
++
++    def wait_for_patches(self, count, timeout=5):
++        with self.changed:
++            return self.changed.wait_for(lambda: len(self.patches) >= count, timeout)
++
++
++class ProgressCardTest(unittest.TestCase):
++    def start(self, **kwargs):
++        # Generated stand-ins only. Tests never use local application credentials.
++        self.test_id = f"test_id_{id(self)}"
++        self.test_secret = f"test_secret_{id(self)}"
++        card = FeishuProgressCard(self.test_id, self.test_secret, **kwargs)
++        api = FakeMessageAPI()
++        card._client.im.v1.message = api
++        self.addCleanup(card.finish)
++        self.assertEqual(card.send_initial("oc_test", "清理测试目录\n附加说明"), "om_one")
++        return card, api
++
++    def test_tool_events_build_safe_snapshot_and_failure_card(self):
++        card, api = self.start()
++        card.update(1, "read_file", file_path="/private/work/清单.txt", command="不可读参数")
++        card.update(1, "read_file", status="done")
++        card.update(2, "terminal", command=f"/bin/rm --flag {self.test_secret}")
++        card.update(3, "web_search", keyword=f"{self.test_id} 测试目录")
++        card.update(4, "new_tool", keyword="未知工具的原始参数")
++        card.update(2, "terminal", command="stale")
++        snapshot = asdict(card.snapshot)
++        self.assertEqual(set(snapshot), {"title", "started_at", "iteration", "current_tool", "steps",
++                                         "collapsed_done", "state", "conclusion"})
++        self.assertEqual(snapshot["title"], "清理测试目录")
++        self.assertIsInstance(snapshot["started_at"], float)
++        self.assertEqual((snapshot["iteration"], snapshot["current_tool"], snapshot["state"],
++                          snapshot["conclusion"]), (4, "new_tool", "running", ""))
++        self.assertEqual(snapshot["steps"], (
++            {"text": "正在读取文件：清单.txt", "status": "done"},
++            {"text": "正在执行命令：rm", "status": "done"},
++            {"text": "正在搜索：[已隐藏] 测试目录", "status": "done"},
++            {"text": "new_tool", "status": "current"},
++        ))
++        self.assertNotIn(self.test_id, repr(snapshot))
++        self.assertNotIn(self.test_secret, repr(snapshot))
++        self.assertTrue(card.finish(success=False, conclusion=f"路径不存在。请核对清单。{self.test_secret}"))
++        terminal = api.patches[-1][2]
++        self.assertEqual(terminal["header"]["template"], "red")
++        self.assertEqual(value(terminal), 8)
++        self.assertEqual(card.snapshot.steps[-1].status, "failed")
++        self.assertIn("停在第 4 轮：路径不存在", element(terminal, "status_line")["content"])
++        self.assertIn("请核对清单", element(terminal, "conclusion")["content"])
++        self.assertNotIn(self.test_secret, json.dumps(terminal))
++
++    def test_mapped_labels_collapse_steps_and_support_chartless_card(self):
++        card, api = self.start(show_chart=False)
++        for iteration, (tool, label) in enumerate(TOOL_LABELS_ZH.items(), 1):
++            card.update(iteration, tool)
++            self.assertEqual(card.snapshot.steps[-1].text, label)
++        card.update(iteration + 1, "browser_click")
++        self.assertEqual(card.snapshot.steps[-1].text, "正在浏览网页")
++        self.assertEqual(len(card.snapshot.steps), 8)
++        self.assertEqual(card.snapshot.collapsed_done, iteration + 1 - 8)
++        self.assertTrue(card.finish(conclusion="已清理测试目录"))
++        terminal = api.patches[-1][2]
++        self.assertEqual({item["element_id"] for item in terminal["body"]["elements"]},
++                         {"steps", "status_line", "conclusion"})
++        self.assertIn(f"已完成 {iteration + 1 - 8} 步", element(terminal, "steps")["content"])
++
++    def test_bursts_and_terminal_share_the_patch_interval(self):
++        card, api = self.start()
++        initial = json.loads(api.creates[0].body.content)
++        self.assertEqual(api.creates[0].body.msg_type, "interactive")
++        self.assertEqual(value(initial), 0)
++        self.assertEqual(element(initial, "status_line")["content"], "收到，正在处理。")
++        self.assertEqual(card.send_initial("oc_repeat", "重复发卡"), "om_one")
++        for iteration in range(1, 5):
++            card.update(iteration, "terminal", command="ls --private")
++        self.assertTrue(api.wait_for_patches(1))
++        self.assertEqual(value(api.patches[0][2]), 8)
++        card.update(5, "terminal", command="ls")
++        card.update(500, "read_file", file_path="/private/list.txt")
++        self.assertTrue(api.wait_for_patches(2))
++        self.assertEqual(value(api.patches[1][2]), 90)
++        chart = element(api.patches[1][2], "progress_bar")["chart_spec"]
++        self.assertFalse(chart["label"]["visible"])
++        self.assertFalse(chart["tooltip"]["visible"])
++        card.update(501, "terminal", command="ls")
++        self.assertTrue(card.finish(conclusion="已核对结果"))
++        self.assertTrue(card.finish(success=False, conclusion="忽略重复终态"))
++        self.assertEqual(len(api.creates), 1)
++        self.assertEqual([message_id for _, message_id, _ in api.patches], ["om_one"] * 3)
++        self.assertEqual([value(payload) for _, _, payload in api.patches], [8, 90, 100])
++        for previous, current in zip(api.patches, api.patches[1:]):
++            self.assertGreaterEqual(current[0] - previous[0], 0.8)
++        terminal = api.patches[-1][2]
++        self.assertEqual(terminal["header"]["template"], "green")
++        self.assertIn("共 501 轮", element(terminal, "status_line")["content"])
++        self.assertNotIn("%", repr([payload for _, _, payload in api.patches]))
++
++    def test_heartbeat_uses_elapsed_time_without_new_events(self):
++        card, api = self.start()
++        changed_at = time.monotonic()
++        card.update(1, "read_file", file_path="list.txt")
++        self.assertTrue(api.wait_for_patches(1))
++        card.update(1, "read_file", file_path="list.txt")
++        self.assertTrue(api.wait_for_patches(2, timeout=15))
++        self.assertGreaterEqual(api.patches[1][0] - changed_at, 12)
++        normal, heartbeat = (payload for _, _, payload in api.patches)
++        self.assertIn("已用 0 分 12 秒", element(heartbeat, "status_line")["content"])
++        element(heartbeat, "status_line")["content"] = element(normal, "status_line")["content"]
++        self.assertEqual(heartbeat, normal)
++
++    def test_retry_uses_latest_snapshot_and_stops_after_three_attempts(self):
++        card, api = self.start()
++        api.results = [False, RuntimeError(self.test_secret), False]
++        card.update(1, "terminal", command="ls")
++        with self.assertLogs(FeishuProgressCard.__module__, "WARNING") as captured:
++            self.assertTrue(api.wait_for_patches(1))
++            card.update(2, "read_file", file_path="list.txt")
++            self.assertTrue(api.wait_for_patches(3, timeout=8))
++            self.assertFalse(card.finish(conclusion="文字结论由调用方发送"))
++            card.update(3, "terminal")
++        self.assertEqual(len(api.patches), 3)
++        self.assertEqual([value(payload) for _, _, payload in api.patches], [2, 4, 4])
++        times = [timestamp for timestamp, _, _ in api.patches]
++        self.assertGreaterEqual(times[1] - times[0], 1)
++        self.assertGreaterEqual(times[2] - times[1], 3)
++        self.assertNotIn(self.test_secret, repr(captured.output))
++
++    def test_sdk_requests_and_auth_logs_with_mock_http(self):
++        test_id = f"auth_id_{id(self)}"
++        test_secret = f"auth_secret_{id(self)}"
++
++        def fake_http(method, url, **kwargs):
++            if url.endswith("tenant_access_token/internal"):
++                self.assertEqual(json.loads(kwargs["data"]), {"app_id": test_id, "app_secret": test_secret})
++                body = {"tenant_access_token": "synthetic-access-token", "expire": 7200}
++            elif method == "POST" and url.endswith("/im/v1/messages"):
++                body = {"data": {"message_id": "om_sdk"}}
++            elif method == "PATCH" and url.endswith("/im/v1/messages/om_sdk"):
++                body = {}
++            else:
++                self.fail(f"Unexpected request {method} {url}")
++            return SimpleNamespace(status_code=200, headers={"Content-Type": "application/json"},
++                                   content=json.dumps(dict(body, code=0)).encode())
++
++        with patch.dict(os.environ, {"FEISHU_APP_ID": test_id, "FEISHU_APP_SECRET": test_secret}), \
++                patch("requests.request", side_effect=fake_http) as http, \
++                self.assertLogs("Lark", "DEBUG") as sdk_logs:
++            card = FeishuProgressCard()
++            self.assertEqual(card.send_initial("oc_test", "清理测试目录"), "om_sdk")
++            self.assertTrue(card.finish())
++            logging.getLogger("Lark").debug("unrelated SDK logging remains enabled")
++        self.assertEqual([call.args[0] for call in http.call_args_list], ["POST", "POST", "PATCH"])
++        self.assertEqual(sdk_logs.output, ["DEBUG:Lark:unrelated SDK logging remains enabled"])
++
++
++if __name__ == "__main__":
++    unittest.main()
